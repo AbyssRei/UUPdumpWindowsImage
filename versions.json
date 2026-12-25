@@ -1,3 +1,38 @@
 {
-  "versions": []
+  "versions": [
+    {
+      "updateId": "42a1a4a4-a2f4-4f6d-9a54-487eb243b641",
+      "lang": "zh-cn",
+      "edition": "PROFESSIONAL",
+      "arch": "amd64",
+      "build": "29728.1002",
+      "title": "Windows 11 Insider Preview 29728.1002 (rs_prerelease)",
+      "channel": "Experimental",
+      "dateAdded": "2026-12-14T22:00:04Z",
+      "dir": "Windows_11_Insider_Preview_29728.1002_rs_prerelease_amd64",
+      "state": "built",
+      "config": {
+        "autodl": 3,
+        "updates": 1,
+        "cleanup": 1,
+        "netfx": 1,
+        "esd": 1,
+        "virtualEditions": [
+          "ProfessionalWorkstation",
+          "ProfessionalEducation",
+          "Education",
+          "Enterprise",
+          "ServerRdsh",
+          "IoTEnterprise",
+          "IoTEnterpriseK"
+        ]
+      },
+      "lastBuild": {
+        "runId": "51759430846",
+        "date": "2026-12-25",
+        "iso": "29728.1002.261210-1517.RS_PRERELEASE_CLIENTMULTI_X64FRE_ZH-CN.ISO",
+        "bytes": 5337929728
+      }
+    }
+  ]
 }
