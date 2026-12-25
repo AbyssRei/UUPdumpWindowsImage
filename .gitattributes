@@ -1,0 +1,11 @@
+# 仓库自有文件按常规处理。
+*.ps1 text eol=crlf
+*.md  text
+*.yml text
+
+# versions/ 不随仓库提交（CI 运行时抓取），但本地跑 fetch-package.ps1 会
+# 在这里留下文件。这些是 UUP dump 生成物，core.autocrlf=true 会把 .cmd / .ini
+# 的 CRLF 规范化成 LF，破坏与原包的逐字节一致 —— 所以关闭一切转换。
+# 通用规则里的 *.ps1 / *.md 也会命中 files/get_aria2.ps1 与 readme.unix.md，
+# 所以这条必须放在最后：gitattributes 中后匹配的行胜出。
+versions/** -text

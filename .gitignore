@@ -1,0 +1,19 @@
+# 版本目录由 CI 运行时从 UUP dump 抓取，不随仓库提交。
+# 本地跑 scripts/fetch-package.ps1 会在这里留下文件。
+versions/
+
+# 抓到的包在运行时下载/解压出的产物，以及打包出的归档
+*.iso
+*.7z
+*.7z.*
+UUPs/
+aria2_script.*.txt
+aria2_download.log
+convert-UUP.cmd
+create_virtual_editions.cmd
+**/files/aria2c.exe
+**/files/7zr.exe
+**/files/uup-converter-wimlib.7z
+**/files/convert.sh
+**/files/convert_ve_plugin
+**/files/*.log
