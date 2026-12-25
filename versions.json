@@ -10,7 +10,7 @@
       "channel": "Experimental",
       "dateAdded": "2026-12-14T22:00:04Z",
       "dir": "Windows_11_Insider_Preview_29728.1002_rs_prerelease_amd64",
-      "state": "built",
+      "state": "available",
       "config": {
         "autodl": 3,
         "updates": 1,
