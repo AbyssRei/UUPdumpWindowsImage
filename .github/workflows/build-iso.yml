@@ -1,0 +1,513 @@
+name: Build ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      update_id:
+        description: 'UUP set id（UUP dump 页面 URL 里的 id=）'
+        required: true
+        type: string
+      lang:
+        description: '语言（pack=）'
+        required: true
+        type: string
+        default: 'zh-cn'
+      edition:
+        description: '基础 edition（edition=），大小写无关'
+        required: true
+        type: string
+        default: 'professional'
+      virtual_editions:
+        description: '是否创建虚拟 edition'
+        required: true
+        type: choice
+        default: enabled
+        options:
+          - enabled
+          - disabled
+      virtual_edition_list:
+        description: '指定要创建的虚拟 edition，逗号分隔；留空则用该 edition 支持的全部'
+        required: false
+        type: string
+      updates:
+        description: '集成累积更新（default = 跟随页面勾选）'
+        required: true
+        type: choice
+        default: 'on'
+        options:
+          - default
+          - 'on'
+          - 'off'
+      cleanup:
+        description: '组件清理（default = 跟随页面勾选）'
+        required: true
+        type: choice
+        default: 'on'
+        options:
+          - default
+          - 'on'
+          - 'off'
+      netfx:
+        description: '集成 .NET Framework 3.5（default = 跟随页面勾选）'
+        required: true
+        type: choice
+        default: 'on'
+        options:
+          - default
+          - 'on'
+          - 'off'
+      esd:
+        description: 'ESD 压缩（default = 跟随页面勾选）'
+        required: true
+        type: choice
+        default: 'on'
+        options:
+          - default
+          - 'on'
+          - 'off'
+
+# 默认只读；需要写权限的 job 在下面单独声明。
+permissions:
+  contents: read
+
+# 同一个 update id 串行：解析与读台账都不该并发跑同一份输入。
+# 不同 update id 但推出同一个目录名的，由 build / publish job 的 concurrency 兜住。
+concurrency:
+  group: build-iso-${{ inputs.update_id }}
+  cancel-in-progress: false
+
+jobs:
+  # 解析单独成一个 job：concurrency 只能引用 github / inputs / vars / needs，
+  # 拿不到 steps 的输出，所以目录名必须经 job outputs 传给 build。
+  resolve:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      dir: ${{ steps.resolve.outputs.dir }}
+      build: ${{ steps.resolve.outputs.build }}
+      arch: ${{ steps.resolve.outputs.arch }}
+      title: ${{ steps.resolve.outputs.title }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      dateAdded: ${{ steps.resolve.outputs.dateAdded }}
+      lang: ${{ steps.resolve.outputs.lang }}
+      edition: ${{ steps.resolve.outputs.edition }}
+
+    steps:
+
+    # 检出本仓库（要读 versions.json 与脚本）
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    # 目录名 / 构建号 / channel / 添加日期：台账里有 dir 就复用，
+    # 没有就向 UUP dump 查询并推导。同时校验语言与 edition，
+    # 并输出页面原值 lang / edition 供抓包步骤复用
+    - name: Resolve version
+      id: resolve
+      shell: pwsh
+      run: |
+        ./scripts/resolve-version.ps1 `
+          -UpdateId '${{ inputs.update_id }}' `
+          -Lang '${{ inputs.lang }}' `
+          -Edition '${{ inputs.edition }}'
+
+  build:
+    needs: resolve
+    runs-on: windows-latest
+    # 兜底：生成脚本的下载重试没有上限（第 97、117 行失败后直接跳回重试）
+    timeout-minutes: 300
+    # release 的 tag 就是目录名，所以按目录名串行：两个不同 update id
+    # 推出同一个目录名时，后者等前者跑完，而不是同时争同一个 tag。
+    # 同版本不同架构的目录名不同，仍然可以并行。
+    concurrency:
+      group: build-iso-${{ needs.resolve.outputs.dir }}
+      cancel-in-progress: false
+    # 写回 versions.json 台账需要 contents: write。
+    permissions:
+      contents: write
+
+    env:
+      VERSION_DIR: versions/${{ needs.resolve.outputs.dir }}
+
+    steps:
+
+    # 检出本仓库
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    # 版本目录不随仓库提交，按解析结果从 UUP dump 抓取。
+    # 语言与 edition 用 resolve 步骤校验过的页面原值，配合 -Prevalidated
+    # 省掉 selectlang.php 与 selectedition.php 两次重复查询。
+    # 实际提交的表单参数作为 output 传出，台账记的是真提交的值。
+    - name: Fetch the version package
+      id: fetch
+      shell: pwsh
+      run: |
+        # 用 hashtable splatting 传参：数组 splatting 会把 '-Updates' 这类
+        # 字符串当成位置参数，与后面的 [Nullable[int]] 参数错位。
+        $noVe = '${{ inputs.virtual_editions }}' -eq 'disabled'
+        $fetchArgs = @{
+          UpdateId     = '${{ inputs.update_id }}'
+          Lang         = '${{ needs.resolve.outputs.lang }}'
+          Edition      = '${{ needs.resolve.outputs.edition }}'
+          Dir          = '${{ needs.resolve.outputs.dir }}'
+          Prevalidated = $true
+        }
+        if (-not $noVe -and '${{ inputs.virtual_edition_list }}') {
+          $fetchArgs.VirtualEditions = '${{ inputs.virtual_edition_list }}'
+        }
+        if ($noVe) { $fetchArgs.NoVirtualEditions = $true }
+
+        # 构建选项：选 on/off 时强制覆盖，选 default 时不传该参数，跟随页面勾选状态。
+        # 输入默认值是 on，也就是四项默认强制开启。
+        if ('${{ inputs.updates }}' -eq 'on')  { $fetchArgs.Updates = 1 }
+        if ('${{ inputs.updates }}' -eq 'off') { $fetchArgs.Updates = 0 }
+        if ('${{ inputs.cleanup }}' -eq 'on')  { $fetchArgs.Cleanup = 1 }
+        if ('${{ inputs.cleanup }}' -eq 'off') { $fetchArgs.Cleanup = 0 }
+        if ('${{ inputs.netfx }}' -eq 'on')    { $fetchArgs.Netfx = 1 }
+        if ('${{ inputs.netfx }}' -eq 'off')   { $fetchArgs.Netfx = 0 }
+        if ('${{ inputs.esd }}' -eq 'on')      { $fetchArgs.Esd = 1 }
+        if ('${{ inputs.esd }}' -eq 'off')     { $fetchArgs.Esd = 0 }
+
+        ./scripts/fetch-package.ps1 @fetchArgs
+
+    # ConvertConfig.ini 是 UUP dump 生成物，不能提交改动；
+    # 纯 CI 用途下也不需要 converter 结束时的按键等待
+    - name: Disable converter interactive wait
+      shell: pwsh
+      run: |
+        $f = Join-Path $env:VERSION_DIR 'ConvertConfig.ini'
+        (Get-Content $f) -replace '^AutoExit\s*=\s*0', 'AutoExit     =1' |
+          Set-Content $f -Encoding ASCII
+        Select-String -Path $f -Pattern '^AutoExit'
+
+    # 制作ISO。生成脚本第 24 行 `cd /d "%~dp0"` 会把自己切到
+    # 所在目录，所以这里的 cd 只是为了让 dir 输出可读
+    - name: UUP dump WinISO
+      shell: cmd
+      run: |
+        cd "%VERSION_DIR%"
+        dir
+        uup_download_windows.cmd
+
+    # 校验：生成脚本的退出码不可信（goto :EOF 会重置 ERRORLEVEL），
+    # 成功与否只看产物。判定分层在脚本里（L0–L8），阈值与错误码都由脚本持有，
+    # 不在此重复。构建号/架构/语言用于 L8 元数据一致性，取 CI 解析出的
+    # 页面原值（build / arch 来自 API，语言来自 selectlang.php 的 pack）。
+    - name: Verify ISO
+      shell: pwsh
+      run: |
+        ./scripts/verify-iso.ps1 -Dir $env:VERSION_DIR `
+          -ExpectedBuild '${{ needs.resolve.outputs.build }}' `
+          -ExpectedArch '${{ needs.resolve.outputs.arch }}' `
+          -ExpectedLang '${{ needs.resolve.outputs.lang }}'
+
+    # 查看目录
+    - name: dir dir
+      shell: cmd
+      run: |
+        cd "%VERSION_DIR%"
+        dir
+
+    # 打包。产物名与 release tag 同名
+    - name: Package binaries
+      run: |
+        7z a -v1950M ${{ needs.resolve.outputs.dir }}.7z ./${{ env.VERSION_DIR }}/*.iso -mx=9
+
+    # 校验抓到的包与预期一致（含包内转换配置），并把这次构建记进台账。
+    # lang / edition 记的是提交给 UUP dump 的页面原值，不是触发表单里的原始输入
+    - name: Update the ledger
+      shell: pwsh
+      run: |
+        $iso = Get-ChildItem -LiteralPath $env:VERSION_DIR -Filter '*.iso' -File |
+          Sort-Object Length -Descending | Select-Object -First 1
+        ./scripts/update-ledger.ps1 `
+          -UpdateId '${{ inputs.update_id }}' `
+          -Lang '${{ needs.resolve.outputs.lang }}' `
+          -Edition '${{ steps.fetch.outputs.edition }}' `
+          -Dir '${{ needs.resolve.outputs.dir }}' `
+          -Build '${{ needs.resolve.outputs.build }}' `
+          -Arch '${{ needs.resolve.outputs.arch }}' `
+          -Title '${{ needs.resolve.outputs.title }}' `
+          -Channel '${{ needs.resolve.outputs.channel }}' `
+          -DateAdded '${{ needs.resolve.outputs.dateAdded }}' `
+          -Autodl '${{ steps.fetch.outputs.autodl }}' `
+          -Updates '${{ steps.fetch.outputs.updates }}' `
+          -Cleanup '${{ steps.fetch.outputs.cleanup }}' `
+          -Netfx '${{ steps.fetch.outputs.netfx }}' `
+          -Esd '${{ steps.fetch.outputs.esd }}' `
+          -VirtualEditions '${{ steps.fetch.outputs.virtualEditions }}' `
+          -IsoPath $iso.FullName
+
+    # 生成 release 说明。下载者只看得到分卷，不知道里面有哪些 edition，
+    # 所以把构建配置写进 body。lang / edition 与台账一致，记的是页面原值。
+    - name: Write the release notes
+      shell: pwsh
+      run: |
+        $iso = Get-ChildItem -LiteralPath $env:VERSION_DIR -Filter '*.iso' -File |
+          Sort-Object Length -Descending | Select-Object -First 1
+        $ve = '${{ steps.fetch.outputs.virtualEditions }}' -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        $gib = [math]::Round($iso.Length / 1GB, 3)
+
+        # 分三次写：标题与元信息、虚拟 edition 列表、构建选项与镜像。
+        # 虚拟 edition 数量不定，单独追加比塞进一个数组更好读。
+        $f = 'release-notes.md'
+        Set-Content -LiteralPath $f -Value @(
+          '## ${{ needs.resolve.outputs.title }}'
+          ''
+          '| 项 | 值 |'
+          '| --- | --- |'
+          '| Build | ${{ needs.resolve.outputs.build }} |'
+          '| Channel | ${{ needs.resolve.outputs.channel }} |'
+          '| 架构 | ${{ needs.resolve.outputs.arch }} |'
+          '| 语言 | ${{ needs.resolve.outputs.lang }} |'
+          '| 基础 edition | ${{ steps.fetch.outputs.edition }} |'
+          '| UUP set id | `${{ inputs.update_id }}` |'
+          ''
+          '镜像由多个 edition 合一（文件名里的 `CLIENTMULTI`），基础 edition 只是请求起点。'
+          ''
+        ) -Encoding utf8
+
+        if ($ve.Count -gt 0) {
+          Add-Content -LiteralPath $f -Value @(
+            "### 包含的虚拟 edition（$($ve.Count) 个）"
+            ''
+          ) -Encoding utf8
+          Add-Content -LiteralPath $f -Value ($ve | ForEach-Object { "- $_" }) -Encoding utf8
+        } else {
+          Add-Content -LiteralPath $f -Value @(
+            '### 虚拟 edition'
+            ''
+            '本次构建未创建虚拟 edition，镜像只含基础 edition。'
+          ) -Encoding utf8
+        }
+
+        Add-Content -LiteralPath $f -Value @(
+          ''
+          '### 构建选项'
+          ''
+          '| 选项 | 值 |'
+          '| --- | --- |'
+          '| 集成累积更新 | ${{ steps.fetch.outputs.updates }} |'
+          '| 组件清理 | ${{ steps.fetch.outputs.cleanup }} |'
+          '| 集成 .NET Framework 3.5 | ${{ steps.fetch.outputs.netfx }} |'
+          '| ESD 压缩 | ${{ steps.fetch.outputs.esd }} |'
+          ''
+          '### 镜像'
+          ''
+          '```'
+          $iso.Name
+          "$gib GiB / $($iso.Length) bytes"
+          '```'
+          ''
+          '分卷用 7-Zip 合并后得到上述 ISO。'
+        ) -Encoding utf8
+
+        Get-Content $f
+
+    # 台账由 CI 维护，提交回仓库。这里记的是 state=built —— ISO 已校验通过，
+    # Release 还没发布；publish job 成功后才翻成 available。
+    - name: Commit the ledger
+      run: |
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add versions.json
+        git diff --staged --quiet || git commit -m 'chore: record build ${{ needs.resolve.outputs.dir }}'
+        git push
+
+    # 把分卷与 release 说明一起交出去，供 publish job 发布。
+    # 这样发布失败只需重跑 publish，不必重跑数十分钟的 ISO 构建。
+    # overwrite：v4+ 的 artifact 不可变，同名上传会 409。单独重跑 build job
+    # （gh run rerun --job）时上一 attempt 的 artifact 还在，不覆盖就传不上去。
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ needs.resolve.outputs.dir }}
+        overwrite: true
+        path: |
+          ${{ needs.resolve.outputs.dir }}.7z*
+          release-notes.md
+
+  # 发布独立成 job：tag 就是目录名（title 自带构建号，目录名本身唯一）。
+  # 大分卷上传偶发 GitHub 5xx，独立 job 可以只重跑发布。
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    concurrency:
+      group: build-iso-${{ needs.resolve.outputs.dir }}
+      cancel-in-progress: false
+
+    steps:
+    # 要改 versions.json，所以需要仓库副本。
+    #
+    # ref 显式指向触发分支的最新 tip：build job 在本次 run 里才把台账推上去，
+    # 检出的必须包含那条提交，mark-published 才能找到本次的 update id。
+    #
+    # fetch-depth: 0 拉全量历史：仓库只有十来个文件，代价可忽略，但能让下面
+    # Commit the ledger 的 rebase 重试在非浅克隆下可靠。
+    - name: Checkout repository
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ github.ref_name }}
+        fetch-depth: 0
+
+    - name: Download artifacts
+      uses: actions/download-artifact@v7
+      with:
+        name: ${{ needs.resolve.outputs.dir }}
+        path: dist
+
+    # 增量补传 + 末尾发布：远端已传好的卷跳过，只补缺失的；全部校验通过才
+    # 把草稿转成发布。重跑单调收敛，失败不会让 Release 比重跑前更残缺。
+    - name: Publish release
+      working-directory: dist
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG: ${{ needs.resolve.outputs.dir }}
+      run: |
+        set -euo pipefail
+
+        # 1. 查 Release 是否存在。gh release view 同时查已发布（REST）与草稿
+        #    （GraphQL），草稿也能按 pending tag 找到。
+        #    只有"确实没有"才创建草稿；网络抖动或鉴权失败一律停下，不猜状态。
+        if ! state=$(gh release view "$TAG" --json isDraft,assets 2>err.txt); then
+          if grep -qE 'release not found|HTTP 404' err.txt; then
+            echo "Release 不存在，创建草稿"
+            gh release create "$TAG" --draft --title "$TAG" --notes-file release-notes.md
+            state=$(gh release view "$TAG" --json isDraft,assets)
+          else
+            echo "::error::查询 Release 失败（非 404），不猜状态：$(cat err.txt)"
+            exit 1
+          fi
+        else
+          # 已存在：只更新标题与说明。不带 --draft，gh 用 NilBoolFlag，
+          # 省略时不会改动当前草稿/已发布状态。
+          gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md
+        fi
+
+        # 2. 本地清单：name + size。GitHub 会改写含特殊字符的附件名（非
+        #    [A-Za-z0-9_+@-] 的连续字符换成 .），目录名里的逗号会变成点。
+        #    本地先按同一规则 sanitize：幂等，本地名与远端名必然一致，
+        #    上传与校验对的是同一个名字。
+        sanitize() {
+          printf '%s' "$1" | sed -E 's/[^A-Za-z0-9_+@-]+/./g; s/\.{2,}/./g; s/^\.//; s/\.$//'
+        }
+        : > local.tsv
+        for f in "$TAG".7z.*; do
+          [ -f "$f" ] || continue
+          safe=$(sanitize "$f")
+          [ "$safe" = "$f" ] || mv -- "$f" "$safe"
+          printf '%s\t%s\n' "$safe" "$(stat -c %s "$safe")" >> local.tsv
+        done
+        if [ ! -s local.tsv ]; then
+          echo "::error::本地没有 $TAG.7z.* 分卷，artifact 可能不完整"
+          exit 1
+        fi
+        sort -o local.tsv local.tsv
+        echo "本地分卷 $(wc -l < local.tsv) 个："
+        cat local.tsv
+
+        # 3. 远端已有清单：name -> size + state。
+        #    state 要是 starter（上游 502 留下的空附件），size 再对也不能算传好了。
+        fetch_remote() {
+          gh release view "$TAG" --json assets \
+            --jq '.assets[] | "\(.name)\t\(.size)\t\(.state)"' | sort
+        }
+        fetch_remote > remote.tsv
+
+        # 4. 增量上传：远端已有同名、字节数一致且已传完就跳过，只补缺失的。
+        #    大小不符或没传完的旧附件用 delete-asset 显式删掉再传，删除动作
+        #    可控可观测；已经传好的卷不动。
+        while IFS=$'\t' read -r name size; do
+          remote=$(awk -F'\t' -v n="$name" '$1==n {print $2"\t"$3}' remote.tsv)
+          remote_size=${remote%%$'\t'*}
+          remote_state=${remote##*$'\t'}
+          if [ "$remote_size" = "$size" ] && [ "$remote_state" = "uploaded" ]; then
+            echo "跳过 $name（远端已有，$size 字节）"
+            continue
+          fi
+          if [ -n "$remote_size" ]; then
+            echo "远端 $name 是 $remote_size 字节 / $remote_state，本地 $size 字节，先删除旧附件"
+            gh release delete-asset "$TAG" "$name" --yes
+          fi
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "$name"; then
+              ok=1
+              break
+            fi
+            echo "上传 $name 第 $attempt 次失败，等待重试"
+            sleep $((attempt * 20))
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::上传 $name 失败，已重试 3 次"
+            exit 1
+          fi
+        done < local.tsv
+
+        # 5. 校验：远端必须与本地逐条一致（名字 + 字节数 + 已传完）。
+        #    上传完要重新拉一次远端状态，不能复用第 3 步的快照。
+        fetch_remote > remote.tsv
+        while IFS=$'\t' read -r name size; do
+          if ! awk -F'\t' -v n="$name" -v s="$size" \
+               '$1==n && $2==s && $3=="uploaded" {found=1} END {exit !found}' remote.tsv; then
+            echo "::error::$name 在 Release 上缺失、大小不符或未传完（本地 $size 字节）"
+            exit 1
+          fi
+        done < local.tsv
+
+        #    删掉不在本次清单里的陈旧分卷，否则它会一直卡住校验。
+        #    只动本 tag 的分卷，不碰手工加到 Release 上的其它附件。
+        prefix="$(sanitize "$TAG").7z."
+        while IFS=$'\t' read -r name size state; do
+          case "$name" in
+            "$prefix"*) ;;
+            *) continue ;;
+          esac
+          if ! awk -F'\t' -v n="$name" '$1==n {found=1} END {exit !found}' local.tsv; then
+            echo "删除陈旧分卷 $name（$size 字节 / $state，不在本次清单里）"
+            gh release delete-asset "$TAG" "$name" --yes
+          fi
+        done < remote.tsv
+
+        # 6. 全部校验通过后才发布。草稿期间 tag 与 Release 对外都不可见，
+        #    下载者不会看到半成品；失败时草稿留着，重跑接着补。
+        #    现查一次草稿状态，不复用第 1 步的快照。
+        if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
+          echo "校验通过，发布草稿"
+          gh release edit "$TAG" --draft=false
+        else
+          echo "校验通过，Release 已处于发布状态"
+        fi
+
+    # 台账翻成 available。必须排在发布成功之后 —— 发布失败时台账停在 built，
+    # 如实反映"ISO 好了但没发出去"。mark-published.ps1 幂等，重跑不重复提交。
+    - name: Mark the ledger as published
+      shell: pwsh
+      run: |
+        ./scripts/mark-published.ps1 -UpdateId '${{ inputs.update_id }}'
+
+    # 提交台账。build job 推过之后 main 可能又前进了（并行的其它构建），
+    # 所以先 rebase 再推，推不动就重试。
+    - name: Commit the ledger
+      run: |
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add versions.json
+        if git diff --staged --quiet; then
+          echo "台账无改动，跳过提交"
+          exit 0
+        fi
+        git commit -m 'chore: mark ${{ needs.resolve.outputs.dir }} as published'
+        for attempt in 1 2 3; do
+          if git push; then
+            exit 0
+          fi
+          echo "推送第 $attempt 次失败，rebase 后重试"
+          git pull --rebase --autostash
+          sleep $((attempt * 10))
+        done
+        echo "::error::台账推送失败，已重试 3 次"
+        exit 1
